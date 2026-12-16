@@ -42,6 +42,21 @@
 //                      TinyUSB 0.21.0へUSBDイベントキュー飽和時の復旧パッチを追加
 //                      BRCVのLF、CR、CRLF、LFCR終端処理を修正
 //                      時間依存のメモリ・IOアクセス関数をRAM実行へ変更
+//  26/12/16 v2.11      Issue #15: CDC送信キュー満杯時のmutex連続取得によるCore0のUSB処理停止を修正
+//                      mutex待ちをWFE無しのtry_enter方式へ変更(RP2350回避策の二重WFEでの取りこぼし対策)
+//                      16進引数を飽和変換し、80000000h以上の値が負値となりバッファ外を書換える問題を修正
+//                      空パラメータの位置保持(strsep化)と第5パラメータ(Slot/Mode)の解析漏れを修正
+//                      コマンドキュー満杯時は受信を保留してUSBバックプレッシャーをかける(取りこぼし/停止防止)
+//                      BRCVはバッファ使用コマンドの完了を待ってから受信し、実行順序を保証
+//                      BRCV長さ0の即時完了、行長超過時は次の改行まで破棄、改行コードの学習に対応
+//                      LSCR,0指定時にBSCRの条件ループが無限ループになる問題を修正
+//                      BRCV本体受信中のDTR OFF/BREAK/USB切断で受信を中断し、再接続後すぐコマンド受付へ復帰
+//                      BRCV本体の途切れタイムアウト(HSET,4 既定1000ms、0で無効)でFAILを返し中断、HINFにBRCVTO表示
+//                      ローカルレビュー指摘対応: 空行での改行誤学習、初回BRCVのCR/LF分割、LSCR,0の成立時FAIL、
+//                      BRCV待ちのキュー走査をO(1)化、タイムアウト判定の早期return、診断コードをMGA_DIAG(既定OFF)へ分離、
+//                      TinyUSBパッチ適用済み判定の誤判定(クリーンビルドで未適用)を修正
+//  (注) 修正箇所のコメント "夜間試験3-n" は patch#15/夜間試験_20261216.md の不具合番号(GitHub Issue未起票)
+//       "レビュー#n" は同書13章のローカルレビュー指摘番号
 //
 ////////////////////////////////////////////////////////////////////////
 
@@ -148,10 +163,11 @@
 #define RX_BUF_SIZE  2048
 #define ASCII_LF     0x0A
 #define ASCII_CR     0x0D
+#define HEX_ARG_LIMIT 0x1000000                  // 夜間試験3-2: 16進引数の上限(飽和値)。全範囲チェックで範囲外となる
 #define CMD_BUF_NUM  2048
 #define DATABUF_SIZE 64*1024                     // 64KB バッファ
 #define CMP_LOOP     1000
-uint16_t cmpLoopMax = CMP_LOOP;
+uint32_t cmpLoopMax = CMP_LOOP;                  // Issue #9: LSCRの上限を16bitへ切り捨てない
 
 
 #define LED_PIN      25
@@ -169,6 +185,10 @@ uint16_t cmpLoopMax = CMP_LOOP;
 
 #define HSET_ADDRESS_P6MODE 3
 #define HSET_DEFNUM_P6MODE false                // PC6001 modeの 初期値(無効)
+
+#define HSET_ADDRESS_BRCVTO 4
+#define HSET_DEFNUM_BRCVTO 1000                 // BRCV本体の受信途切れタイムアウト初期値(ms)。0で無効
+#define HSET_MAX_BRCVTO 0xFFFF                  // BRCVタイムアウト設定の上限(ms)
 
 
 uint8_t slotMem[DATABUF_SIZE];                    // ワークバッファ (64KB) // スロットデータ保存領域
@@ -375,6 +395,7 @@ static inline uint32_t urgb_u32(uint8_t r, uint8_t g, uint8_t b) {
 
 //void custom_cdc_task(void);
 void cdc_task(void); // 前方宣言
+static void brcv_timeout_task(void); // 夜間試験3-10: 前方宣言
 
 
 // コマンドリングバッファは commands.h の Command_t を使用 // 実体はここにある
@@ -382,11 +403,16 @@ volatile Command_t commandBufs[CMD_BUF_NUM]; // コマンドキュー配列 // C
 volatile int write_idx = 0;                  // 次に書き込むインデックス // produce index
 volatile int read_idx = 0;                   // 次に読むインデックス // consume index
 volatile int count = 0;                      // キュー内の有効エントリ数 // 同期注意
+// 夜間試験3-5/レビュー#4: キュー内(実行中を含む)のBuffer使用コマンド数。cmdcount_mutexで更新
+static volatile int bufCmdPending = 0;
+static bool cmdUsesBuf[CMD_BUF_NUM];         // 各エントリがBuffer使用コマンドか (登録時に設定、完了時に参照)
 
 // RX/TX バッファ
 //uint8_t rx_buf[CFG_TUD_CDC_RX_BUFSIZE];      // TinyUSB CDC の RX バッファ // 受信一時格納
 //uint8_t tx_buf[CFG_TUD_CDC_TX_BUFSIZE];      // TinyUSB CDC の TX バッファ // 使用箇所あり
 static uint8_t rx_buf[CFG_TUD_CDC_RX_BUFSIZE] __attribute__((aligned(4)));
+static uint32_t rxLen = 0;                   // 夜間試験3-4: rx_buf の有効長
+static uint32_t rxPos = 0;                   // 夜間試験3-4: rx_buf の未処理位置 (コマンドキュー満杯時に保留)
 static uint8_t tx_buf[CFG_TUD_CDC_TX_BUFSIZE] __attribute__((aligned(4)));
 // RX tmp DATA BUFFER [UART>Reader](64K)
 // uint8_t temp_rx_data[DATABUF_SIZE];          // 一時データバッファ（未使用箇所がある） // 将来用
@@ -394,6 +420,22 @@ static uint8_t tx_buf[CFG_TUD_CDC_TX_BUFSIZE] __attribute__((aligned(4)));
 #define LINE_BUF_SIZE 2048
 char lineBuf[LINE_BUF_SIZE];                 // 1 行のコマンドを蓄えるバッファ // 改行まで保持
 size_t lineLen = 0;                          // 現在の lineBuf 長 // インデックス
+static bool lineOverflow = false;            // 夜間試験3-8: 行長超過中 (次の改行まで破棄)
+// 夜間試験3-7: 改行コード学習 (1文字改行ホストでBRCV本体先頭の改行文字を捨てない)
+static bool eolKnown = false;                // 改行コード(1文字/2文字)を直前の行から学習済み
+static bool eolAfterLine = false;            // 直前の受信文字が行末の1文字目
+static bool eolTwo = false;                  // 学習した改行が2文字(CRLF/LFCR)
+static uint8_t eolFirst = 0;                 // 学習した改行の1文字目
+static uint8_t eolLast = 0;                  // 直近の行末1文字目
+
+// BRCV本体の受信状態 (切断・途切れ時に中断できるようtud_cdc_rx_cbの外に置く。Core0のみが操作)
+static int brcvAddress;                      // BRCV 受信先アドレス(次に書くバッファ位置)
+static int brcvRemain;                       // BRCV 本体の残りバイト数
+static bool brcvActive = false;              // BRCV 本体受信中
+static char brcvPendingEol = 0;              // BRCV直後に残る2文字目の改行コード
+static uint32_t brcvLastRxUs = 0;            // BRCV 本体を最後に受信した時刻(us)
+static bool brcvDiscard = false;             // 途切れタイムアウト後、無通信になるまで受信を破棄中
+static uint32_t brcvTimeoutMs = HSET_DEFNUM_BRCVTO; // HSET,4 で設定する途切れタイムアウト(ms)
 
 // 結果戻り値定義 (元のまま)
 #define CMD_OK      0
@@ -433,11 +475,34 @@ typedef struct {
 } cdc_tx_state_t;
 
 static cdc_tx_state_t cdc_tx;
+#if defined(MGA_DIAG) && MGA_DIAG
+// Issue #15診断: RAMだけに進行位置を記録する(USB出力・メモリ確保なし)。CMakeの MGA_DIAG=ON 時のみ有効
+volatile uint32_t mga_core0_stage;
+volatile uint32_t mga_core1_stage;
+volatile uint32_t mga_usb_loops;
+volatile uint32_t mga_rx_callbacks;
+volatile uint32_t mga_assert_count;
+volatile uintptr_t mga_assert_caller;
+#define MGA_MARK(stmt) do { stmt; } while (0)
+// Issue #15診断: TinyUSBアサートでCPUを止めず、呼出し元をRAMへ記録する
+void mga_tusb_assert(void) {
+    mga_assert_count++;
+    mga_assert_caller = (uintptr_t)__builtin_return_address(0);
+}
+#else
+#define MGA_MARK(stmt) do { } while (0)              // リリースビルドでは診断マーカーを生成しない
+#endif
+
+// Issue #15: mutex_enter_blockingはRP2350の回避策で二重WFEとなり、SEVが1回しか来ないと解放済みでも眠り続ける。
+// コア間の短時間ロックはWFEを使わずtry_enterで回す
+static inline void mutex_enter_spin(mutex_t *m) {
+    while (!mutex_try_enter(m, NULL)) tight_loop_contents();
+}
 
 static int cdc_queue_reserve(void) {
     while (true) {
-        mutex_enter_blocking(&cdc_producer_mutex);
-        mutex_enter_blocking(&cdc_output_mutex);
+        mutex_enter_spin(&cdc_producer_mutex);
+        mutex_enter_spin(&cdc_output_mutex);
         if (cdc_tx.count < CDC_PRINTF_QSIZE - 1) {
             int index = cdc_tx.write_index;
             cdc_tx.queue[index].state = CDC_MSG_WRITING;
@@ -448,12 +513,15 @@ static int cdc_queue_reserve(void) {
         }
         mutex_exit(&cdc_output_mutex);
         mutex_exit(&cdc_producer_mutex);
-        tight_loop_contents();
+        // Issue #15: 満杯時はmutexを持たずに空きを待つ（Core0のmutex取得を飢餓させない）
+        while (*(volatile int *)&cdc_tx.count >= CDC_PRINTF_QSIZE - 1) {
+            busy_wait_us_32(10);
+        }
     }
 }
 
 static inline void cdc_queue_publish(int index, size_t length) {
-    mutex_enter_blocking(&cdc_output_mutex);
+    mutex_enter_spin(&cdc_output_mutex);
     if (cdc_tx.queue[index].state != CDC_MSG_WRITING) {
         mutex_exit(&cdc_output_mutex);
         mutex_exit(&cdc_producer_mutex);
@@ -466,8 +534,8 @@ static inline void cdc_queue_publish(int index, size_t length) {
 }
 
 static void cdc_queue_reset(void) {
-    mutex_enter_blocking(&cdc_producer_mutex);
-    mutex_enter_blocking(&cdc_output_mutex);
+    mutex_enter_spin(&cdc_producer_mutex);
+    mutex_enter_spin(&cdc_output_mutex);
     for (int i = 0; i < CDC_PRINTF_QSIZE; i++) cdc_tx.queue[i].state = CDC_MSG_FREE;
     cdc_tx.write_index = 0;
     cdc_tx.read_index = 0;
@@ -998,8 +1066,8 @@ int executeCommands(uint8_t *slotMem, size_t bufSize, uint16_t startAddress,uint
     passCount = 0;
     errCount = 0;
     
-    uint16_t i = startAddress;
-    uint16_t loopCount = 0;
+    int i = startAddress;                         // Issue #7: 10000hで実行位置を巻き戻さない
+    uint32_t loopCount = 0;                       // Issue #9: 設定上限と同じ幅で比較する
     
     while (i < bufSize) {
         uint8_t command = slotMem[i];
@@ -1079,7 +1147,7 @@ int executeCommands(uint8_t *slotMem, size_t bufSize, uint16_t startAddress,uint
                     loopCount = 0;
                     i += 4;  // 次の命令をスキップ
                 }
-                if (loopCount == cmpLoopMax){
+                if (loopCount != 0 && loopCount >= cmpLoopMax){   // 夜間試験3-9: LSCR,0で無限ループにしない(成立時=0は対象外 レビュー#3)
                     if (comdbgFlag) printf("Loop Out Error\n");
                     lastError = ERR_LOOP_OUT;
                     errCount = execState.instructionPC;
@@ -1095,7 +1163,7 @@ int executeCommands(uint8_t *slotMem, size_t bufSize, uint16_t startAddress,uint
                     loopCount = 0;
                     i += 4;  // 次の命令をスキップ
                 }
-                if (loopCount == cmpLoopMax){
+                if (loopCount != 0 && loopCount >= cmpLoopMax){   // 夜間試験3-9: LSCR,0で無限ループにしない(成立時=0は対象外 レビュー#3)
                     if (comdbgFlag) printf("Loop Out Error\n");
                     lastError = ERR_LOOP_OUT;
                     errCount = execState.instructionPC;
@@ -1111,7 +1179,7 @@ int executeCommands(uint8_t *slotMem, size_t bufSize, uint16_t startAddress,uint
                     loopCount = 0;
                     i += 4;  // 次の命令をスキップ
                 }
-                if (loopCount == cmpLoopMax){
+                if (loopCount != 0 && loopCount >= cmpLoopMax){   // 夜間試験3-9: LSCR,0で無限ループにしない(成立時=0は対象外 レビュー#3)
                     if (comdbgFlag) printf("Loop Out Error\n");
                     lastError = ERR_LOOP_OUT;
                     errCount = execState.instructionPC;
@@ -1127,7 +1195,7 @@ int executeCommands(uint8_t *slotMem, size_t bufSize, uint16_t startAddress,uint
                     loopCount = 0;
                     i += 4;  // 次の命令をスキップ
                 }
-                if (loopCount == cmpLoopMax){
+                if (loopCount != 0 && loopCount >= cmpLoopMax){   // 夜間試験3-9: LSCR,0で無限ループにしない(成立時=0は対象外 レビュー#3)
                     if (comdbgFlag) printf("Loop Out Error\n");
                     lastError = ERR_LOOP_OUT;
                     errCount = execState.instructionPC;
@@ -1270,12 +1338,15 @@ int parse_hex_string(const char *s, int *val) {
     for (size_t i = start; s[i]; ++i) {             // 文字ごとに 16 進判定
         if (!is_hex_digit(s[i])) return 0;          // 不正文字があれば失敗
     }
+    // 夜間試験3-2: 80000000h以上が負値になりバッファ外を書換えるため、sscanfを使わず上限で飽和させる
     int v = 0;
-    if (sscanf(s, "%x", &v) == 1) {                 // 16 進で読み込み
-        *val = v;                                   // 結果格納
-        return 1;                                   // 成功
+    for (size_t i = start; s[i]; ++i) {
+        int c = toupper((unsigned char)s[i]);
+        v = (v << 4) | ((c <= '9') ? (c - '0') : (c - 'A' + 10));
+        if (v >= HEX_ARG_LIMIT) { v = HEX_ARG_LIMIT; break; }
     }
-    return 0;                                       // それ以外は失敗
+    *val = v;                                       // 結果格納
+    return 1;                                       // 成功
 }
 
 int cmd_hwVersion(const Command_t* cmd) {
@@ -1301,6 +1372,7 @@ int cmd_hwInfomation(const Command_t* cmd) {
    cdc_printf("RDWAIT,%d\n",rdWait);          // Memory アクセスWait Read
    cdc_printf("WRWAIT,%d\n",wrWait);          // Memory アクセスWait Write
    cdc_printf("P6MODDE,%d\n",p6_16kbMode);          // PC6001 mode flag
+   cdc_printf("BRCVTO,%d\n",brcvTimeoutMs);         // 夜間試験3-10: BRCV本体の途切れタイムアウト(ms)
    return CMD_OK;
 }
 
@@ -1336,6 +1408,13 @@ int cmd_hset(const Command_t* cmd) {
             else p6_16kbMode = false;
             return CMD_OK;
             break;
+
+        case HSET_ADDRESS_BRCVTO:                   // 夜間試験3-10: BRCV本体の途切れタイムアウト(ms)、0で無効
+            if (cmd->arg_val[1] == -1) brcvTimeoutMs = HSET_DEFNUM_BRCVTO;
+            else if (cmd->arg_val[1] > HSET_MAX_BRCVTO) return CMD_FAIL;
+            else brcvTimeoutMs = (uint32_t)cmd->arg_val[1];
+            return CMD_OK;
+            break;
     }
     return CMD_FAIL;
 }
@@ -1365,7 +1444,7 @@ int cmd_bufClear(const Command_t* cmd) {
     if (cmd->arg_val[2] == -1)  fillData = 0xff; // fill デフォルト 0xff
     else                        fillData = cmd->arg_val[2];
 
-    if (startAddress + length >= DATABUF_SIZE)  length = length - startAddress; // 範囲超過時補正
+    if (startAddress + length >= DATABUF_SIZE)  length = DATABUF_SIZE - startAddress; // Issue #6: バッファ末尾までに補正
  
     for (i = startAddress ; i < (startAddress + length) ; i++){
         slotMem[i] = (uint8_t)fillData;          // 指定値で埋める
@@ -1390,7 +1469,8 @@ int cmd_bufScript(const Command_t* cmd) {
     }
 
 
-    return executeCommands(slotMem, sizeof(slotMem)-startAddress,startAddress,slot);
+    if (startAddress < 0 || startAddress >= sizeof(slotMem)) return CMD_FAIL; // Issue #8
+    return executeCommands(slotMem, sizeof(slotMem),startAddress,slot); // Issue #8: 絶対終了位置を渡す
 }
 
 
@@ -1451,7 +1531,7 @@ int cmd_slotWriteMem(const Command_t* cmd) {
     if (!z80AddressVaild(cmd->arg_val[0]))  return CMD_FAIL; // アドレス判定
     address = (uint16_t)cmd->arg_val[0];
 
-    if (cmd->arg_val[1] == -1)  return CMD_FAIL;            // データ必須
+    if (cmd->arg_val[1] < 0 || cmd->arg_val[1] > 0xff) return CMD_FAIL; // Issue #11: byte範囲外の書込みを拒否
     data = (uint8_t) cmd->arg_val[1];
 
     slot = slotVaild(cmd->arg_val[2]);
@@ -1511,6 +1591,9 @@ int cmd_slotM1Dump(const Command_t* cmd) {
     if (cmd->arg_val[1] == -1)  length = 128;
     else                        length = cmd->arg_val[1];
 
+    if (length < 0) return CMD_FAIL;
+    if (length > DATABUF_SIZE - startAddress) length = DATABUF_SIZE - startAddress; // Issue #12: FFFFhで読出し終了
+
     slot = slotVaild(cmd->arg_val[2]);                      // スロット取得
 
     for (size_t i = startAddress; i < (startAddress + length); i += 16) {
@@ -1554,6 +1637,9 @@ int cmd_slotDump(const Command_t* cmd) {
 
     if (cmd->arg_val[1] == -1)  length = 128;
     else                        length = cmd->arg_val[1];
+
+    if (length < 0) return CMD_FAIL;
+    if (length > DATABUF_SIZE - startAddress) length = DATABUF_SIZE - startAddress; // Issue #12: FFFFhで読出し終了
 
     slot = slotVaild(cmd->arg_val[2]);                      // スロット取得
 
@@ -1817,7 +1903,7 @@ int cmd_ioWrite(const Command_t* cmd) {
     if (!z80AddressVaild(cmd->arg_val[0]))  return CMD_FAIL; // IO 番号チェック
     address = (uint16_t)cmd->arg_val[0];
 
-    if (cmd->arg_val[1] == -1)  return CMD_FAIL;            // データ必須
+    if (cmd->arg_val[1] < 0 || cmd->arg_val[1] > 0xff) return CMD_FAIL; // Issue #11: byte範囲外の書込みを拒否
     data = (uint8_t) cmd->arg_val[1];
 
     if (displayFlag == true) cdc_printf("%04x : %02x\n",address,data);               // デバッグ出力
@@ -1914,6 +2000,8 @@ int cmd_slotReadTransferWithHash(const Command_t* cmd) {
 // RMSET,[Mapper Selecter Address],[Bank Address],[Bank size]   (追加 V1.40～) Mega ROM Mapperの設定
 int cmd_romMapperSet(const Command_t* cmd) {
 
+    if (cmd->arg_val[2] == 0) return CMD_FAIL;    // Issue #13: 0バイトのバンク設定を拒否
+
     if (!z80AddressVaild(cmd->arg_val[0]))  {
         return CMD_FAIL;
     }
@@ -1938,27 +2026,27 @@ int cmd_romMapperSet(const Command_t* cmd) {
 // RMRD,[Mapper Start],[Mapper End](,[Slot])                    (追加 V1.40～) Mega ROMの一括Read
 int cmd_romMapperRead(const Command_t* cmd) {
 
-    uint8_t bankStart,Banklength;
+    int bankStart,Banklength;                       // Issue #4: 終端100hでバンク番号を巻き戻さない
     uint8_t slot;
-    uint8_t bank;
+    int bank;
     uint8_t readData;
     uint16_t address;
 
     int length = 0;
-    int totalLength = 0;
     bool cmdResult;
         
     if (cmd->arg_val[0] == -1)  return CMD_FAIL;            // データ必須
-    bankStart = (uint8_t) cmd->arg_val[0];
+    bankStart = cmd->arg_val[0];
+    if (bankStart < 0 || bankStart > 0xff) return CMD_FAIL;
 
     if (cmd->arg_val[1] == -1)  return CMD_FAIL;            // データ必須
-    Banklength = (uint8_t) cmd->arg_val[1];
+    Banklength = cmd->arg_val[1];
+    if (Banklength < 0 || Banklength > 0x100 - bankStart) return CMD_FAIL;
 
     slot = slotVaild(cmd->arg_val[2]);
     if (slot == 0) return CMD_FAIL;                         // スロット不正
 
-    totalLength = romMapper.romReadSize * Banklength;
-    cmdResult = CMD_OK;
+    cmdResult = CMD_OK;                             // レビュー#9: Issue #10修正で未使用となったtotalLengthを削除
 
     for (bank = bankStart;bank < (bankStart+Banklength);bank++){
         address = romMapper.romReadAddress;
@@ -1968,7 +2056,8 @@ int cmd_romMapperRead(const Command_t* cmd) {
 
         length = 0;
         while(length < (int) romMapper.romReadSize){
-            int chunk = ((totalLength - length) < CDC_PRINTF_BUF_SIZE) ? (totalLength - length) : CDC_PRINTF_BUF_SIZE; // 分割サイズ決定
+            int remain = (int)romMapper.romReadSize - length; // Issue #10: バンク内の残量で分割
+            int chunk = (remain < CDC_PRINTF_BUF_SIZE) ? remain : CDC_PRINTF_BUF_SIZE;
             int index = cdc_queue_reserve();
 
             for (int i=0;i<chunk;i++){
@@ -2040,13 +2129,16 @@ void core1_entry(); // commands.c のテーブルを使うので先に宣言 (�
 
 void core1_entry() {
     while (true) {
+        MGA_MARK(mga_core1_stage = 1);
         if (count > 0) {
             // バッファからコマンド取り出し
             if(commandBufs[read_idx].valid) {
                 bool dispatched = false;
                 for (size_t i=0; i<cmd_table_size; ++i) { // commands.c で定義されたテーブルを参照
                     if (strcmp((const char *)commandBufs[read_idx].cmd, cmd_table[i].name)==0) { // コマンド名比較
+                        MGA_MARK(mga_core1_stage = 2);
                         int cmd_err = cmd_table[i].func((const Command_t *)&commandBufs[read_idx]); // 実行
+                        MGA_MARK(mga_core1_stage = 3);
                         if (displayFlag){
 //                          printf("C:%s R:%d %02x %02x\n",commandBufs[read_idx].cmd,cmd_err,slotMem[0],slotMem[1]); //debugd
                             if (cmd_err == CMD_OK)  cdc_printf("OK\n"); // 成功表示
@@ -2064,7 +2156,12 @@ void core1_entry() {
                 if(!dispatched)
                     cdc_printf("Unknown command: [%s]\n", commandBufs[read_idx].cmd); // 未登録コマンド
             }
-            mutex_enter_blocking(&cmdcount_mutex);
+            MGA_MARK(mga_core1_stage = 4);
+            mutex_enter_spin(&cmdcount_mutex);
+            if (cmdUsesBuf[read_idx]) {                 // 夜間試験3-5/レビュー#4: Buffer使用コマンドの完了
+                cmdUsesBuf[read_idx] = false;
+                bufCmdPending--;
+            }
             commandBufs[read_idx].valid = false;        // 使用済みにする
             read_idx = (read_idx + 1) % CMD_BUF_NUM;    // 次の読み出し位置へ
             count--;                                    // 件数デクリメント
@@ -2134,11 +2231,15 @@ int main(void)
     // main run loop
     while (1) {
         // TinyUSB device task | must be called regurlarly
+        MGA_MARK(mga_core0_stage = 1);
         tud_task();                                   // TinyUSB の定期処理 (USB イベント処理)
        
         // cdc tasks
+        MGA_MARK(mga_core0_stage = 2);
         cdc_task();                                   // CDC キュー送受信処理
+        MGA_MARK(mga_core0_stage = 3);
         ledTask(false);                                    // LED 更新
+        MGA_MARK(mga_usb_loops++);
     }
 
     // indicate no error
@@ -2147,11 +2248,14 @@ int main(void)
 
 void cdc_task(void)
 {
+    MGA_MARK(mga_core0_stage = 20);
 //  if (tud_cdc_connected()){                         // CDC 接続されているか
   if (tud_ready()){                         // CDC 接続されているか(DTS無し対策)
+        MGA_MARK(mga_core0_stage = 21);
+        brcv_timeout_task();                          // 夜間試験3-10: BRCV本体の途切れタイムアウト監視
 //        printf("tud_ready\n");
         //受信TASK
-        if (tud_cdc_available()) {                    // 受信データがあるか
+        if (tud_cdc_available() || rxPos < rxLen) {   // 受信データ(または保留中の受信データ)があるか
             tud_cdc_rx_cb(0);                         // 受信コールバック処理 (read とパースを行う)
         }else{
 //            sleep_ms(1);                              // 無ければ少し待つ
@@ -2162,11 +2266,15 @@ void cdc_task(void)
 
     // 送信TASK
     // CDC出力バッファから実際にUSBに出力
+    MGA_MARK(mga_core0_stage = 22);
     if (tud_ready() && tud_cdc_n_ready(0)) {
+        MGA_MARK(mga_core0_stage = 23);
         int tx_index = -1;
         size_t tx_offset = 0;
         size_t tx_remain = 0;
-        mutex_enter_blocking(&cdc_output_mutex);
+        // Issue #15: Core0 must keep servicing USB while Core1 owns the TX metadata.
+        if (!mutex_try_enter(&cdc_output_mutex, NULL)) return;
+        MGA_MARK(mga_core0_stage = 24);
         if (!cdc_tx.active && cdc_tx.count > 0 && cdc_tx.queue[cdc_tx.read_index].state == CDC_MSG_READY) {
             cdc_tx.length = (cdc_tx.queue[cdc_tx.read_index].binLength == 0) ?
                             strlen(cdc_tx.queue[cdc_tx.read_index].buf) :
@@ -2181,20 +2289,25 @@ void cdc_task(void)
             tx_remain = cdc_tx.length - cdc_tx.offset;
         }
         mutex_exit(&cdc_output_mutex);
+        MGA_MARK(mga_core0_stage = 25);
 
         if (tx_index >= 0) {
             uint32_t available = tud_cdc_n_write_available(0);
+            MGA_MARK(mga_core0_stage = 26);
             uint32_t write_len = (available < tx_remain) ? available : (uint32_t)tx_remain;
             uint32_t written = 0;
             if (write_len > 0) written = tud_cdc_write(&cdc_tx.queue[tx_index].buf[tx_offset], write_len);
+            MGA_MARK(mga_core0_stage = 27);
 
-            mutex_enter_blocking(&cdc_output_mutex);
+            mutex_enter_spin(&cdc_output_mutex);
+            MGA_MARK(mga_core0_stage = 28);
             if (cdc_tx.active && cdc_tx.read_index == tx_index &&
                 cdc_tx.queue[tx_index].state == CDC_MSG_SENDING) {
                 cdc_tx.offset += written;
             }
             if (cdc_tx.active && cdc_tx.offset == cdc_tx.length) {
                 tud_cdc_write_flush();               // キュー1件の末尾でのみflush
+                MGA_MARK(mga_core0_stage = 29);
                 cdc_tx.queue[cdc_tx.read_index].state = CDC_MSG_FREE;
                 cdc_tx.read_index = (cdc_tx.read_index + 1) % CDC_PRINTF_QSIZE;
                 cdc_tx.count--;
@@ -2203,6 +2316,7 @@ void cdc_task(void)
                 cdc_tx.offset = 0;
             }
             mutex_exit(&cdc_output_mutex);
+            MGA_MARK(mga_core0_stage = 30);
         }
     }
 
@@ -2210,16 +2324,76 @@ void cdc_task(void)
 
 // callback when data is received on a CDC interface
 
+// 夜間試験3-10: 受付済みBRCV(write_idxに解析済み)をキューへ登録する。remain=0でOK、0以外でCore1がFAILを返す
+// (正常完了とタイムアウト中断で共通。BRCVの受付時点でキューの空きは確認済み)
+static void brcv_enqueue_result(int remain) {
+    mutex_enter_spin(&cmdcount_mutex);
+    cmdUsesBuf[write_idx] = false;                     // BRCV本体はCore0で書込み済み(Core1はOK/FAIL判定のみ)
+    commandBufs[write_idx].arg_val[1] = remain;
+    commandBufs[write_idx].valid = true;               // 受信完了 => コマンドを有効化
+    write_idx = (write_idx + 1) % CMD_BUF_NUM;         // 次の書き込み位置へ
+    count++;                                           // キュー件数インクリメント
+    mutex_exit(&cmdcount_mutex);
+}
+
+// 夜間試験3-7: 改行コードの学習状態を初期化する (接続状態変化・BRCV中断で共通)
+static void eol_learning_reset(void) {
+    eolKnown = false;
+    eolAfterLine = false;
+    eolTwo = false;
+    eolFirst = 0;
+    eolLast = 0;
+}
+
+// 夜間試験3-10: BRCV本体受信の中断。受信途中の状態・行バッファ・未処理の受信データを破棄する
+// reportFail=true のときは保留中のBRCVを残量付きでキューへ登録し、Core1の cmd_host2buf() に FAIL を返させる
+// (Core0のコールバック/タスクからのみ呼ぶ。送信キューは破棄しない)
+static void brcv_abort(bool reportFail) {
+    if (brcvActive && reportFail) {
+        brcv_enqueue_result(brcvRemain);              // 0以外 => FAIL
+    }
+    brcvActive = false;
+    brcvRemain = 0;
+    brcvPendingEol = 0;
+    lineLen = 0;
+    lineOverflow = false;
+    eol_learning_reset();
+    rxPos = rxLen;                                    // 読出し済みで未処理の受信データを破棄
+    tud_cdc_read_flush();                             // TinyUSB受信FIFOに残るデータを破棄
+}
+
+// 夜間試験3-10: BRCV本体の途切れタイムアウト監視 (cdc_task から毎ループ呼ぶ)
+static void brcv_timeout_task(void) {
+    if (brcvTimeoutMs == 0) return;                   // HSET,4,0 で無効(従来動作)
+    if (!brcvActive && !brcvDiscard) return;          // レビュー#5: 監視対象が無いときはタイマーを読まない
+    uint32_t now = time_us_32();
+    if ((now - brcvLastRxUs) <= brcvTimeoutMs * 1000u) return;
+    if (brcvActive) {
+        brcv_abort(true);                             // 途切れ => FAIL を返して中断
+        brcvDiscard = true;                           // 遅れて届く本体の残りをコマンドとして実行しない
+        brcvLastRxUs = now;
+    } else if (brcvDiscard) {
+        brcvDiscard = false;                          // 設定時間の無通信を確認 => 通常受信へ復帰
+    }
+}
+
 void tud_cdc_line_state_cb(uint8_t itf, bool dtr, bool rts)
 {
     printf("Set CDC Parameter...\n");
     displayFlag = true;
     crlfFlag = false;         // CR/LF 判定フラグ (BRCV 用)
+    eol_learning_reset();     // 夜間試験3-7: 接続先が変わった可能性があるため改行学習をやり直す
+    if (!dtr && (brcvActive || brcvDiscard)) {        // 夜間試験3-10: ポートclose(DTR OFF)でBRCV受信を中断
+        brcv_abort(false);
+        brcvDiscard = false;
+    }
 
 }
 
 void tud_umount_cb(void) {
     cdc_queue_reset();        // USB切断時は未送信データと送信中状態を破棄
+    brcv_abort(false);        // 夜間試験3-10: USB切断でBRCV受信を中断
+    brcvDiscard = false;
 }
 
 void tud_cdc_send_break_cb(uint8_t itf, uint16_t wValue) {
@@ -2228,21 +2402,52 @@ void tud_cdc_send_break_cb(uint8_t itf, uint16_t wValue) {
     printf("Breaked CDC...\n");
     displayFlag = true;
     cdc_queue_reset();
+    brcv_abort(false);        // 夜間試験3-10: BREAKでBRCV受信を中断
+    brcvDiscard = false;
 
 }
 
 
+// 夜間試験3-5: Bufferを使うコマンドか (BRCVの書込み順序保証用)。キュー登録時に1回だけ判定する
+static bool cmd_name_uses_buffer(const char *name) {
+    static const char *const bufCmds[] = {"BSND", "BSCR", "SMTR", "SMTW", "SMTH", "IOTR", "IOTW", "BCLR", "BDMP"};
+    for (size_t j = 0; j < sizeof(bufCmds) / sizeof(bufCmds[0]); j++) {
+        if (strcmp(name, bufCmds[j]) == 0) return true;
+    }
+    return false;
+}
+
+// 夜間試験3-5: 実行中/待機中のBuffer使用コマンドがあるか。レビュー#4: 件数カウンタでO(1)判定
+static inline bool cmd_queue_uses_buffer(void) {
+    return bufCmdPending > 0;
+}
+
 void tud_cdc_rx_cb(uint8_t itf)
 {
-    static int startAddress;                          // BRCV 受信開始アドレス
-    static int length;                                // BRCV 残り長
-    static bool bcvCmd = false;                       // BRCV 受信モードフラグ
+    MGA_MARK(mga_rx_callbacks++);
+    MGA_MARK(mga_core0_stage = 10);
+    // 夜間試験3-10: BRCV受信状態は brcv_abort() で中断できるよう関数外(brcvAddress/brcvRemain/brcvActive/brcvPendingEol)へ移動
+    #define startAddress   brcvAddress
+    #define length         brcvRemain
+    #define bcvCmd         brcvActive
+    #define pendingLineEnd brcvPendingEol
     static bool bcvFail = false;                      // BRCV チェック失敗フラグ
-    static char pendingLineEnd = 0;                   // BRCV直後に残る2文字目の改行コード
-    uint32_t len = tud_cdc_read(rx_buf, RX_BUF_SIZE-1); // CDC からデータ読み出し
+    uint32_t len;
+    if (rxPos >= rxLen) {
+        rxLen = tud_cdc_read(rx_buf, RX_BUF_SIZE-1);  // CDC からデータ読み出し
+        rxPos = 0;
+        if (rxLen > 0) brcvLastRxUs = time_us_32();   // 夜間試験3-10: 途切れタイムアウト判定用の最終受信時刻
+    }
+    if (brcvDiscard) {                                // 夜間試験3-10: タイムアウト後の遅着データは実行せず破棄
+        rxPos = rxLen;
+        return;
+    }
+    len = rxLen;
+    MGA_MARK(mga_core0_stage = 11);
     char c;
 
-    for (uint32_t i = 0; i < len; ++i) {
+    for (uint32_t i = rxPos; i < len; ++i) {
+        rxPos = i + 1;
 
         if (bcvCmd == true){
             if (pendingLineEnd != 0) {
@@ -2256,13 +2461,9 @@ void tud_cdc_rx_cb(uint8_t itf)
             startAddress += copy_len;
             length -= copy_len;
             i += copy_len - 1;
+            rxPos = i + 1;
             if (length==0){
-                mutex_enter_blocking(&cmdcount_mutex);
-                commandBufs[write_idx].arg_val[1] = 0;
-                commandBufs[write_idx].valid = true;   // 受信完了 => コマンドを有効化
-                write_idx = (write_idx + 1) % CMD_BUF_NUM; // 次の書き込み位置へ
-                count++;                                // キュー件数インクリメント
-                mutex_exit(&cmdcount_mutex);
+                brcv_enqueue_result(0);                 // 受信完了 => コマンドを有効化 (レビュー#8: 中断時と共通化)
                 bcvCmd = false;                         // BRCV モード終了
 #ifdef BIN_DEBUG
                 if (comdbgFlag)
@@ -2282,8 +2483,27 @@ void tud_cdc_rx_cb(uint8_t itf)
             if ((uint8_t)c == ASCII_LF || (uint8_t)c == ASCII_CR) {
                 
                 if (lineLen == 0) crlfFlag = true;      // このFlagが立つ場合は改行は2Byte (CRLF 対策)
+                if (lineLen == 0 && eolAfterLine) {
+                    if ((uint8_t)c != eolLast) {        // CRLF/LFCRの組なら2文字改行と学習
+                        eolKnown = true; eolTwo = true; eolFirst = eolLast;
+                    } else {                            // レビュー#2: 同じ改行文字の連続は空行(1文字改行)と学習
+                        eolKnown = true; eolTwo = false; eolFirst = eolLast;
+                    }
+                }
+                eolAfterLine = (lineLen > 0);           // 行末の1文字目
+                eolLast = (uint8_t)c;
 
                 if (lineLen > 0) {                      // 行バッファに何か入っていればパース開始
+                    if (count >= CMD_BUF_NUM) {         // 夜間試験3-4: コマンドキュー満杯: 改行位置から次回再開し、USB受信を止める
+                        rxPos = i;
+                        return;
+                    }
+                    // 夜間試験3-5: BRCVはCore0で即時にバッファへ書込むため、先行コマンド(Core1)の完了を待って順序を保証する
+                    if (count > 0 && lineLen >= 4 && memcmp(lineBuf, "BRCV", 4) == 0 &&
+                        (lineLen == 4 || lineBuf[4] == ',') && cmd_queue_uses_buffer()) {
+                        rxPos = i;
+                        return;
+                    }
                     lineBuf[lineLen] = '\0';           // NUL 終端
                     // パースしてキューに格納
                     char tmpCmd[MAX_STRING] = {0};     // 一時 CMD 保持
@@ -2296,16 +2516,16 @@ void tud_cdc_rx_cb(uint8_t itf)
                     }
 
                     int idx=0;
-                    char* token = strtok(lineBuf, ","); // カンマ区切り
-
-                    if (token == NULL)  strncpy(tmpCmd, lineBuf, MAX_STRING-1);   // 第1パラのみの特例処理
+                    char* rest = lineBuf;
+                    char* token = strsep(&rest, ",");  // 夜間試験3-3: カンマ区切り (空パラメータも位置を保持)
+                    // レビュー#10: strsepは初回にNULLを返さないため、strtok時代の第1パラのみの特例処理は削除
 
                     while (token && idx<5) {
                         if(idx==0) strncpy(tmpCmd, token, MAX_STRING-1);       // 第1パラはコマンド
                         else       strncpy(tmpArg, token, MAX_STRING-1);       // 第2パラはそのまま保持
         
-                        // 第二パラメータがある場合、16進変換
-                        if ((idx >= 1) && (idx < MAX_ARG) && (strlen(tmpArg) > 0)) {
+                        // 第二パラメータがある場合、16進変換 (夜間試験3-3: 第5パラ=arg_val[3]まで)
+                        if ((idx >= 1) && (idx <= MAX_ARG) && (strlen(tmpArg) > 0)) {
                             if (!parse_hex_string(tmpArg, &(tmp_arg_val[idx-1]))) {
                                 tmp_arg_val[idx-1] = -1; // 変換失敗は -1 を設定
                             }
@@ -2314,7 +2534,7 @@ void tud_cdc_rx_cb(uint8_t itf)
                         if (idx==1) {
                             strncpy(tmpData, tmpCmd, MAX_STRING-1); // （元コードの意図を保つ）
                         }
-                        token = strtok(NULL, ","); // 次トークン
+                        token = strsep(&rest, ","); // 次トークン
                         idx++;
                     }
                     
@@ -2343,23 +2563,33 @@ void tud_cdc_rx_cb(uint8_t itf)
                             else  length = commandBufs[write_idx].arg_val[1];
                             if (length >= DATABUF_SIZE) length = DATABUF_SIZE; // 制限
 
-                            if (startAddress + length >= DATABUF_SIZE)  bcvFail = true; // 合算で範囲チェック
-                            if (bcvFail == false) {
+                            if (startAddress + length > DATABUF_SIZE)  bcvFail = true; // Issue #5: 末尾ちょうどの転送を許可
+                            if (bcvFail == false && length > 0) { // 夜間試験3-6: 長さ0は本体待ちをせず即完了
                                 bcvCmd = true;                   // BRCV 受信モードに移行
+                                brcvLastRxUs = time_us_32();     // 夜間試験3-10: 途切れ判定は本体受信開始から計る
                                 uint8_t opposite = ((uint8_t)c == ASCII_CR) ? ASCII_LF : ASCII_CR;
-                                if (((i + 1) < len) && (rx_buf[i + 1] == opposite)) {
+                                bool eolSingle = eolKnown && (eolTwo ? ((uint8_t)c != eolFirst) : ((uint8_t)c == eolFirst));
+                                if (eolSingle) {
+                                    // 学習済みの改行が1文字: 次のバイトは本体として扱う
+                                } else if (((i + 1) < len) && (rx_buf[i + 1] == opposite)) {
                                     i++;                         // 同一受信内のCRLF/LFCRを即時除外
+                                    rxPos = i + 1;
                                     crlfFlag = true;
-                                } else if (crlfFlag) {
-                                    pendingLineEnd = opposite;   // 受信境界をまたぐ2文字目だけ保留
+                                } else if (crlfFlag || (!eolKnown && (uint8_t)c == ASCII_CR)) {
+                                    // 受信境界をまたぐ2文字目だけ保留 (次バイトが一致した時だけ捨てる)
+                                    // レビュー#6: 改行未学習の初回コマンドがCRで終わった場合もCRLFの可能性があるためLFを保留
+                                    pendingLineEnd = opposite;
                                 }
+                                eolAfterLine = false;            // BRCV行の改行処理は完了(本体を改行学習に使わない)
                             } 
                         }else{
                             bcvCmd = false;                     // BRCV 以外は通常キュー登録
                         }
                         if (bcvCmd == false){
                             
-                            mutex_enter_blocking(&cmdcount_mutex);
+                            mutex_enter_spin(&cmdcount_mutex);
+                            cmdUsesBuf[write_idx] = cmd_name_uses_buffer(tmpCmd);   // レビュー#4: 登録時に1回だけ判定
+                            if (cmdUsesBuf[write_idx]) bufCmdPending++;
                             commandBufs[write_idx].valid = true; // キューエントリを有効化
                             write_idx = (write_idx + 1) % CMD_BUF_NUM; // 書き込みインデックス更新
                             count++;                              // 件数インクリメント
@@ -2371,14 +2601,27 @@ void tud_cdc_rx_cb(uint8_t itf)
                     }
                     lineLen = 0; // 行バッファクリア
                 }
+                lineOverflow = false;                   // 溢れた行は改行で破棄完了
+            } else if (lineOverflow) {
+                // 夜間試験3-8: 溢れた行の残りは改行まで破棄 (後半を別コマンドとして実行しない)
             } else {
+                if (eolAfterLine) {                     // 1文字改行の直後に通常文字: 1文字改行と学習
+                    eolKnown = true; eolTwo = false; eolFirst = eolLast;
+                    eolAfterLine = false;
+                }
                 if (lineLen < LINE_BUF_SIZE-1) {
                     lineBuf[lineLen++] = c;            // 行バッファへ追加
                 } else {
                     // オーバーフロー時はlineバッファクリア
                     lineLen = 0;                        // バッファ溢れ検出 -> クリア
+                    lineOverflow = true;
                 }
             }
         }
     }
+    rxPos = len;                                        // 受信データをすべて処理済み
+    #undef startAddress
+    #undef length
+    #undef bcvCmd
+    #undef pendingLineEnd
 }

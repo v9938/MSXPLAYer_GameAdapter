@@ -31,18 +31,21 @@
 
 | Address | 設定項目 | 内容 | 初期値 |
 |---|---|---|---|
-| `0` | `MEMWAIT` | Memory Read/Write後のWait時間 (`n x 10ns`) | `0` |
-| `1` | `RDWAIT` | Memory Read時の/RD信号幅 (`n x 10ns`) | `100` |
-| `2` | `WRWAIT` | Memory Write時の/WR信号幅 (`n x 10ns`) | `18` |
+| `0` | `MEMWAIT` | Memory Read/Write後の追加待機（CPUサイクル数） | `0` |
+| `1` | `RDWAIT` | Memory Readのデータ取得前待機（CPUサイクル数） | `100` |
+| `2` | `WRWAIT` | Memory Writeの/WR Low中待機（CPUサイクル数） | `18` |
 | `3` | `P6MODE` | PC-6001 16KB mode設定 (`0`:OFF / `1`以上:ON) | `0` |
+| `4` | `BRCVTO` | BRCV本体受信の途切れタイムアウト（ms、`0`で無効、最大`FFFF`） | `3E8`（1000ms） |
 
 - **設定例**:
-  - `HSET,1,64` : RDWAIT を `1000ns=1us` に設定
+  - `HSET,1,64` : RDWAIT を100サイクルに設定
   - `HSET,1` : RDWAIT を初期値に戻す
 
 - **補足**:
+  - WAIT値は`busy_wait_at_least_cycles()`へ渡すCPUサイクル数です。150MHzでは1サイクル約6.67nsですが、実際の信号幅にはGPIO操作等の処理時間も加わります。
+  - REV_F実測ではRD/WR Low幅の増分は約6.9ns/値、基底幅は約75ns/67nsでした。MEMWAITは連続ReadのHigh間隔を増やします。基板や実行条件によって変動します。
   - 設定値は `HINF` コマンドで確認できます。
-  - `HINF` の出力には `MEMWAIT` / `RDWAIT` / `WRWAIT` / `P6MODDE` が表示されます。
+  - `HINF` の出力には `MEMWAIT` / `RDWAIT` / `WRWAIT` / `P6MODDE` / `BRCVTO` が表示されます。
   - 未対応の `Address` を指定した場合は `FAIL` になります。
 
 ---
@@ -115,6 +118,14 @@
   - `BRCV` 実行後直後はバイナリ受信モードへ移行します
   - 範囲外（`BufferAddress + Length` が64KB超）などは `FAIL`
   - コマンド終端には `CR` / `LF` / `CRLF` / `LFCR` を使用できます。
+  - `Length` が `0` の場合は本体を待たずに `OK` になります。
+  - 本体受信中に次のいずれかが起きた場合、受信を中断してコマンド待ちに戻ります（V2.11～）。
+    - COMポートのclose（DTR OFF）、BREAK受信、USB切断：応答は返しません。再接続後すぐにコマンドを受け付けます。
+    - 最後の受信から `HSET,4` で設定した時間（初期値1000ms）データが途切れた：`FAIL` を返します。
+      - その後、同じ時間データが途切れるまでの受信は破棄されます（遅れて届いた本体の残りをコマンドとして実行しません）。
+      - `HSET,4,0` で無効化すると、従来どおり残りを受信するまで待ち続けます。
+  - 中断した場合、それまでに受信した部分のバッファ内容は不定です。
+  - 先行するバッファ使用コマンド（`BSND`、`BSCR`、`SMTR` 等）がある場合は、その完了後に受信を開始します。
 
 ---
 
@@ -174,11 +185,13 @@
   - `MEMWAIT`: Read/Write後のWait値  
     Memory Read/Write後のWait時間 初期値は0  
   - `RDWAIT`: Memory Read時の/RD幅  
-    Memory Readの/RDがLOWになっている時間の設定値 初期値は10 (180ns)  
+    Memory Readのデータ取得前待機サイクル数。初期値は100。/RD幅には処理時間も加わります。  
   - `WRWAIT`: Memory Write時の/WR幅  
-    Memory Writeの/WRがLOWになっている時間の設定値 初期値は10 (180ns)  
+    Memory Writeの/WR Low中待機サイクル数。初期値は18。/WR幅には処理時間も加わります。  
   - `P6MODE`: PC6001カセットモードの設定値  
     PC6001 16K Read Modeの設定値表示  
+  - `BRCVTO`: BRCV本体受信の途切れタイムアウト  
+    `HSET,4`で設定した値（ms、10進表示）。0は無効（V2.11～）  
 
 ---
 
@@ -556,9 +569,9 @@ SPOFF
 |0x00|NOP|何もしない|
 |0x01|Read Memory|Slotに対してReadを実行|
 |0x02|Write Memory|Slotに対してDATAを書き込む (LastDataはDATAで上書きされます)|
-|0x03|Read IO|Slotに対してIOを使ったReadを実行します。(LastDataはReadしたDATAになります)|
-|0x04|Write IO|Slotに対してIOを使ったWriteを実行します。(LastDataはDATAで上書きされます)|
-|0x05|Wait|addressで指定したms時間待機します|
+|0x03|Read IO|IOアドレスに対してReadを実行します。(LastDataはReadしたDATAになります)|
+|0x04|Write IO|IOアドレスに対してWriteを実行します。(LastDataはDATAで上書きされます)|
+|0x05|Wait|addressで指定したマイクロ秒（us）時間待機します|
 |0x06|Compare|LastDataとdataを比較します、一致したら次の命令はスキップします。|
 |0x07|AND|LastData [AND] DATAを計算します、結果が0x00なら次の命令をスキップします。|
 |0x08|OR|LastData [OR] DATAを計算します、結果が0x00なら次の命令をスキップします。|

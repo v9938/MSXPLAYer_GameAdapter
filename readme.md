@@ -248,13 +248,34 @@ ROM DB が使えない場合や一致情報が得られない場合は、ROM サ
 
 ## ファームウェアについて
 
-- Firmware Version: **2.10**
-- PCB REV_B2 / REV_Fを起動時に自動判別します。
+- Firmware Version: **2.11**（`261216_MSXPLAYer_CR.uf2`、HVERの`FIRMWARE VER : 202612161614`）
+- PCB REV_B2 / REV_Fを起動時に自動判別します。1つのUF2で両方に対応しています。
 - USB CDCにはTinyUSB 0.21.0とローカル復旧パッチを使用しています。
 
 下記フォルダーにコンパイル済のファームを置いてあります。  
 
 [ファームウェア置き場](./FIRMWARE/UF2)
+
+### 2.11での主な変更点
+
+- 大量のコマンドを連続で送ったときに、USB通信が止まることがある問題を修正しました（Issue #15）。
+- コマンドの範囲チェック、スクリプト、ROM読出し関連の不具合を修正しました（Issue #4〜#13）。
+- コマンドを読み飛ばさずに確実に順番どおり実行するよう、受信処理を見直しました。
+  - コマンドを大量に送っても取りこぼしません（本体側で受信を一時的に待たせます）。
+  - `BRCV`は、先に送ったバッファ使用コマンドが終わってから受信します。
+  - 改行コードはCR、LF、CRLF、LFCRのどれでも使えます。
+- `BRCV`の本体を送っている途中でCOMポートを閉じたり、送信が途切れたりしても、次のコマンドを受け付けるようになりました。
+  - 途切れの待ち時間は`HSET,4`で設定できます（初期値1000ms）。詳しくは[コマンド仕様](./com_command.md)を参照してください。
+
+### 実機検証
+
+REV_F、REV_B2の両方で、コマンド単体の境界値、異常系、組合せ、長時間の負荷試験を行っています。  
+試験ツールと、試験の手順・判定基準を公開しています。
+
+- [試験ツール](./FIRMWARE/tools/)（Python/PowerShell/Windows C++）
+- [検証シナリオ](./FIRMWARE/verify_scenario/)（全試験の手順、期待値、合否基準）
+
+試験ツールの一部は、カセットのFlashを消去するものがあります。実行前に各READMEの注意事項を必ず確認してください。
 
 ## ファームウェアアップデートについて
 
@@ -289,6 +310,14 @@ FFU支援ツールとして`msxcr_ffu.exe`を提供しています。
   - Slot Clock用PIO（LOW→Hi-Z）
 - `usb_descriptors.c / tusb_config.h`
   - USB CDCのdescriptor/buffer設定
+- `slot_bus_b2.c / slot_bus_rev_f.c / slot_bus.h`
+  - PCBリビジョン別のスロットアクセス処理
+- `factory_test_b2.c / factory_test_rev_f.c / factory_test_dispatch.c`
+  - PCBリビジョン別のFactory Test
+- `cmake/ApplyTinyusbPatches.cmake`、`patches/tinyusb/`
+  - TinyUSBへ当てるパッチ（下記「ビルド」を参照）
+- `tools/`、`verify_scenario/`
+  - 実機検証ツールと検証シナリオ
 
 ### ファームウェア動作概要（データフロー）
 
@@ -299,7 +328,18 @@ FFU支援ツールとして`msxcr_ffu.exe`を提供しています。
 
 ### ビルド
 
-Visual Studio CodeのPIC-SDK2.20環境でコンパイルしています。  
+Visual Studio CodeのPico SDK 2.3.0（Toolchain 15_2_Rel1）環境でコンパイルしています。  
+
+TinyUSB 0.21.0はリポジトリに含めていません。CMakeの構成時に自動でダウンロードし、`FIRMWARE/patches/tinyusb/`のパッチを当ててからビルドします。
+
+```
+cmake -S FIRMWARE -B FIRMWARE/build -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build FIRMWARE/build
+```
+
+- 通常は`0001-usbd-event-queue-recovery.patch`だけを適用します。
+- `-DMGA_DIAG=ON`を付けると、調査用の診断コード（パッチ`0002`/`0003`を含む）を有効にした診断版になります。配布用のUF2は診断なし（OFF）でビルドしたものです。
+- `MGA_DIAG`を切り替える場合は、別のビルドフォルダを使ってください（同じフォルダで切り替えるとエラーで停止します）。
 
 ## USB VID/PIDについて
 

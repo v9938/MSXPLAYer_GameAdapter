@@ -1,0 +1,28 @@
+diff --git a/src/device/usbd.c b/src/device/usbd.c
+--- a/src/device/usbd.c
++++ b/src/device/usbd.c
+@@ -41,6 +41,8 @@
+ volatile uint32_t mga_out_complete_drop_count;
+ volatile uint32_t mga_in_complete_drop_count;
+ 
++volatile uint32_t mga_out_event_enter;
++volatile uint32_t mga_out_event_dequeued;
+ //--------------------------------------------------------------------+
+ // USBD Configuration
+ //--------------------------------------------------------------------+
+@@ -764,6 +766,7 @@
+       case DCD_EVENT_XFER_COMPLETE: {
++        if (event.xfer_complete.ep_addr == 0x02) mga_out_event_dequeued++;
+         // Invoke the class callback associated with the endpoint address
+         uint8_t const ep_addr = event.xfer_complete.ep_addr;
+         uint8_t const epnum = tu_edpt_number(ep_addr);
+         uint8_t const ep_dir = tu_edpt_dir(ep_addr);
+ 
+@@ -1457,6 +1460,7 @@
+     case DCD_EVENT_XFER_COMPLETE: {
++      if (event->xfer_complete.ep_addr == 0x02) mga_out_event_enter++;
+       // Invoke the class callback associated with the endpoint address
+       uint8_t const ep_addr = event->xfer_complete.ep_addr;
+       uint8_t const epnum = tu_edpt_number(ep_addr);
+       uint8_t const ep_dir = tu_edpt_dir(ep_addr);
+ 

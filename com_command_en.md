@@ -31,18 +31,21 @@
 
 | Address | Setting Item | Description | Default |
 |---|---|---|---|
-| `0` | `MEMWAIT` | Wait time after Memory Read/Write (`n x 10ns`) | `0` |
-| `1` | `RDWAIT` | `/RD` signal width during Memory Read (`n x 10ns`) | `100` |
-| `2` | `WRWAIT` | `/WR` signal width during Memory Write (`n x 10ns`) | `18` |
+| `0` | `MEMWAIT` | Additional wait after Memory Read/Write (CPU cycles) | `0` |
+| `1` | `RDWAIT` | Wait before sampling Memory Read data (CPU cycles) | `100` |
+| `2` | `WRWAIT` | Wait while /WR is Low during Memory Write (CPU cycles) | `18` |
 | `3` | `P6MODE` | PC-6001 16KB mode setting (`0`: OFF / `1` or higher: ON) | `0` |
+| `4` | `BRCVTO` | BRCV payload inactivity timeout (ms, `0` disables, max `FFFF`) | `3E8` (1000 ms) |
 
 - **Examples**:
-  - `HSET,1,64` : Sets `RDWAIT` to `1000ns = 1us`
+  - `HSET,1,64` : Sets `RDWAIT` to 100 CPU cycles
   - `HSET,1` : Restores `RDWAIT` to its default value
 
 - **Supplement**:
+  - WAIT values are CPU cycle counts passed to `busy_wait_at_least_cycles()`. At 150 MHz one cycle is approximately 6.67 ns; signal widths also include GPIO and processing overhead.
+  - REV_F measurements showed approximately 6.9 ns per value for RD/WR Low widths, with fitted baseline widths of approximately 75/67 ns. MEMWAIT increases the High interval between consecutive reads. Results depend on board and execution conditions.
   - The current setting values can be checked with the `HINF` command.
-  - The output of `HINF` includes `MEMWAIT` / `RDWAIT` / `WRWAIT` / `P6MODE`.
+  - The output of `HINF` includes `MEMWAIT` / `RDWAIT` / `WRWAIT` / `P6MODE` / `BRCVTO`.
   - Specifying an unsupported `Address` results in `FAIL`.
 
 ---
@@ -115,6 +118,15 @@
   - Immediately after `BRCV` is executed, the device enters binary receive mode.
   - Out-of-range conditions such as `BufferAddress + Length` exceeding 64KB result in `FAIL`.
   - `CR`, `LF`, `CRLF`, and `LFCR` can be used as command terminators.
+  - If `Length` is `0`, the command returns `OK` without waiting for a payload.
+  - Payload reception is aborted and the device returns to command mode when any of the following occurs (V2.11 or later):
+    - COM port close (DTR OFF), BREAK, or USB disconnect: no response is sent. Commands are accepted immediately after reconnecting.
+    - No data arrives for the time set by `HSET,4` (default 1000 ms) since the last received byte: `FAIL` is returned.
+      - Data received until the line is idle for the same time again is discarded, so a late remainder of the payload is not executed as commands.
+      - With `HSET,4,0`, the device waits for the remaining payload indefinitely, as in earlier versions.
+  - After an abort, the buffer contents received so far are undefined.
+  - If a preceding command that uses the buffer (`BSND`, `BSCR`, `SMTR`, etc.) is pending, reception starts after it completes.
+
 
 ---
 
@@ -174,11 +186,13 @@
   - `MEMWAIT`: Wait value after Read/Write  
     Wait time after Memory Read/Write. Default value is 0.
   - `RDWAIT`: `/RD` width during Memory Read  
-    Setting value for how long `/RD` remains LOW during Memory Read. Default value is 10 (180ns).
+    CPU cycles to wait before sampling Memory Read data. The default is 100; /RD width also includes processing overhead.
   - `WRWAIT`: `/WR` width during Memory Write  
-    Setting value for how long `/WR` remains LOW during Memory Write. Default value is 10 (180ns).
+    CPU cycles to wait while /WR is Low during Memory Write. The default is 18; /WR width also includes processing overhead.
   - `P6MODE`: PC-6001 cassette mode setting value  
     Displays the PC-6001 16K Read Mode setting value.
+  - `BRCVTO`: BRCV payload inactivity timeout  
+    Value set by `HSET,4` (ms, shown in decimal). `0` means disabled (V2.11 or later).
 
 ---
 
@@ -556,9 +570,9 @@ to be executed without communicating with the PC.
 |0x00|NOP|Does nothing|
 |0x01|Read Memory|Executes a Read access to the slot|
 |0x02|Write Memory|Writes DATA to the slot (`LastData` is overwritten with DATA)|
-|0x03|Read IO|Executes an IO-based Read access to the slot (`LastData` becomes the read DATA)|
-|0x04|Write IO|Executes an IO-based Write access to the slot (`LastData` is overwritten with DATA)|
-|0x05|Wait|Waits for the number of milliseconds specified by `address`|
+|0x03|Read IO|Reads the IO address (`LastData` becomes the read DATA)|
+|0x04|Write IO|Writes the IO address (`LastData` is overwritten with DATA)|
+|0x05|Wait|Waits for the number of microseconds (us) specified by `address`|
 |0x06|Compare|Compares `LastData` with `data`; if they match, the next instruction is skipped|
 |0x07|AND|Calculates `LastData [AND] DATA`; if the result is `0x00`, the next instruction is skipped|
 |0x08|OR|Calculates `LastData [OR] DATA`; if the result is `0x00`, the next instruction is skipped|

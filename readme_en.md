@@ -252,13 +252,34 @@ If the dump is presumed to have failed, `[unsuccessful]` is added to the beginni
 
 ## Firmware
 
-- Firmware Version: **2.10**
-- PCB REV_B2 / REV_F is detected automatically at startup.
+- Firmware Version: **2.11** (`261216_MSXPLAYer_CR.uf2`, HVER `FIRMWARE VER : 202612161614`)
+- PCB REV_B2 / REV_F is detected automatically at startup. A single UF2 supports both.
 - USB CDC uses TinyUSB 0.21.0 with local recovery patches.
 
 Compiled firmware is available in the following folder:
 
 [Firmware Location](./FIRMWARE/UF2)
+
+### Main changes in 2.11
+
+- Fixed an issue where USB communication could stop when many commands were sent continuously (Issue #15).
+- Fixed range checks, the script engine, and ROM read issues (Issues #4 to #13).
+- Reworked command reception so that commands are never skipped and always run in the order they were sent.
+  - Commands are not dropped even when many are sent at once (the device makes the host wait while its queue is full).
+  - `BRCV` starts receiving only after earlier commands that use the buffer have completed.
+  - CR, LF, CRLF, and LFCR can all be used as line endings.
+- If the COM port is closed or the transfer stalls while a `BRCV` payload is being sent, the device now returns to accepting commands.
+  - The stall timeout can be set with `HSET,4` (default 1000 ms). See the [Command Specification](./com_command_en.md).
+
+### Hardware verification
+
+Boundary, error-handling, combination, and long-running load tests were run on both REV_F and REV_B2.  
+The test tools and the test procedures and pass criteria are published.
+
+- [Test tools](./FIRMWARE/tools/) (Python/PowerShell/Windows C++)
+- [Verification scenarios](./FIRMWARE/verify_scenario/) (procedures, expected results, and pass criteria for all tests; written in Japanese)
+
+Some of the test tools erase cartridge Flash. Always read the notes in each README before running them.
 
 ## Firmware Update
 
@@ -293,6 +314,14 @@ There are two available methods.
   - PIO for slot clock (LOW → Hi-Z)
 - `usb_descriptors.c / tusb_config.h`
   - USB CDC descriptor/buffer configuration
+- `slot_bus_b2.c / slot_bus_rev_f.c / slot_bus.h`
+  - Slot access for each PCB revision
+- `factory_test_b2.c / factory_test_rev_f.c / factory_test_dispatch.c`
+  - Factory Test for each PCB revision
+- `cmake/ApplyTinyusbPatches.cmake`, `patches/tinyusb/`
+  - Patches applied to TinyUSB (see "Build" below)
+- `tools/`, `verify_scenario/`
+  - Hardware verification tools and verification scenarios
 
 ### Firmware Operation Overview (Data Flow)
 
@@ -303,7 +332,18 @@ There are two available methods.
 
 ### Build
 
-Compiled in a Visual Studio Code PIC-SDK2.20 environment.
+Compiled in a Visual Studio Code Pico SDK 2.3.0 (Toolchain 15_2_Rel1) environment.
+
+TinyUSB 0.21.0 is not included in the repository. It is downloaded automatically during CMake configuration, and the patches in `FIRMWARE/patches/tinyusb/` are applied before building.
+
+```
+cmake -S FIRMWARE -B FIRMWARE/build -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build FIRMWARE/build
+```
+
+- Normally only `0001-usbd-event-queue-recovery.patch` is applied.
+- With `-DMGA_DIAG=ON`, a diagnostic build is produced with investigation code enabled (including patches `0002`/`0003`). The distributed UF2 is built without diagnostics (OFF).
+- When switching `MGA_DIAG`, use a separate build folder (switching within the same folder stops with an error).
 
 ## USB VID/PID
 

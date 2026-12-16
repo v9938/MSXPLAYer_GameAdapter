@@ -1,0 +1,13 @@
+# 試験ログ・不一致データ（実行時に生成）
+logs/*
+!logs/.gitkeep
+# Pythonキャッシュ
+__pycache__/
+*.pyc
+# Visual Studioの中間生成物（実行ファイルは host/bin に同梱する）
+host/obj/
+stress/obj/
+*.ilk
+*.pdb
+*.obj
+*.tlog

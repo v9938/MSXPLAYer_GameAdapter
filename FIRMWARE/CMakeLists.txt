@@ -29,6 +29,9 @@ list(APPEND PICO_BOARD_HEADER_DIRS
 )
 set(PICO_BOARD ILF_RP2354B_MSXREADER CACHE STRING "Board type")
 
+# Issue #15調査用の診断コード(mga_*カウンタ、TinyUSB診断パッチ0002/0003、アサート記録)の有効化。リリースはOFF
+option(MGA_DIAG "Enable Issue #15 diagnostic instrumentation" OFF)
+
 # Pico SDK同梱版ではなく、プロジェクトで固定したTinyUSB 0.21.0を使用する
 include(FetchContent)
 FetchContent_Declare(tinyusb_021
@@ -40,9 +43,25 @@ FetchContent_Declare(tinyusb_021
         ${CMAKE_COMMAND}
         -DTINYUSB_SOURCE_DIR=<SOURCE_DIR>
         -DTINYUSB_PATCH_DIR=${CMAKE_CURRENT_LIST_DIR}/patches/tinyusb
+        -DMGA_DIAG=${MGA_DIAG}
         -P ${CMAKE_CURRENT_LIST_DIR}/cmake/ApplyTinyusbPatches.cmake
 )
 FetchContent_MakeAvailable(tinyusb_021)
+# 適用済みのTinyUSBパッチ列がMGA_DIAG設定と一致しているか確認する(切替時の取り違え防止)
+if(MGA_DIAG)
+    set(MGA_EXPECTED_PATCHSET "MGA_DIAG=ON")
+else()
+    set(MGA_EXPECTED_PATCHSET "MGA_DIAG=OFF")
+endif()
+if(EXISTS "${tinyusb_021_SOURCE_DIR}/.mga-patchset")
+    file(STRINGS "${tinyusb_021_SOURCE_DIR}/.mga-patchset" MGA_APPLIED_PATCHSET LIMIT_COUNT 1)
+else()
+    set(MGA_APPLIED_PATCHSET "unknown")
+endif()
+if(NOT MGA_APPLIED_PATCHSET STREQUAL MGA_EXPECTED_PATCHSET)
+    message(FATAL_ERROR "TinyUSB patch set (${MGA_APPLIED_PATCHSET}) does not match ${MGA_EXPECTED_PATCHSET}. "
+                        "Delete ${FETCHCONTENT_BASE_DIR}/tinyusb_021-* and reconfigure.")
+endif()
 set(PICO_TINYUSB_PATH ${tinyusb_021_SOURCE_DIR} CACHE PATH "TinyUSB 0.21.0 source" FORCE)
 
 # Pull in Raspberry Pi Pico SDK (must be before project)
@@ -99,6 +118,11 @@ target_sources(MSXPLAYer_CR PUBLIC
 )
 
 add_dependencies(MSXPLAYer_CR build_timestamp_header)
+
+if(MGA_DIAG)
+    # Issue #15: 診断コードを有効化(TinyUSB側の定義を含め全ターゲットへ伝える)
+    target_compile_definitions(MSXPLAYer_CR PUBLIC MGA_DIAG=1)
+endif()
 
 # Make sure TinyUSB can find tusb_config.h
 target_include_directories(MSXPLAYer_CR PUBLIC

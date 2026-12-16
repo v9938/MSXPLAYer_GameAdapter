@@ -1,0 +1,26 @@
+diff --git a/src/device/usbd.c b/src/device/usbd.c
+--- a/src/device/usbd.c
++++ b/src/device/usbd.c
+@@ -35,6 +35,11 @@
+ #include "device/usbd.h"
+ #include "device/usbd_pvt.h"
+ 
++// Issue #15: diagnostic counters only; preserve the existing recovery behavior.
++volatile uint32_t mga_event_drop_count;
++volatile uint32_t mga_out_complete_drop_count;
++volatile uint32_t mga_in_complete_drop_count;
++
+ //--------------------------------------------------------------------+
+ // USBD Configuration
+ //--------------------------------------------------------------------+
+@@ -1483,3 +1483,4 @@
+   if (send && !queue_event(event, in_isr)) {
++    mga_event_drop_count++;
+     // event dropped by a full queue: undo state that would otherwise wedge permanently
+     if (event->event_id == DCD_EVENT_SETUP_RECEIVED) {
+@@ -1492,3 +1493,5 @@
+       uint8_t const epnum = tu_edpt_number(event->xfer_complete.ep_addr);
+       uint8_t const ep_dir = tu_edpt_dir(event->xfer_complete.ep_addr);
++      if (ep_dir == TUSB_DIR_OUT) mga_out_complete_drop_count++;
++      else mga_in_complete_drop_count++;
+       _usbd_dev.ep_status[epnum][ep_dir] &= (uint8_t) ~(TU_EDPT_STATE_BUSY | TU_EDPT_STATE_CLAIMED);
